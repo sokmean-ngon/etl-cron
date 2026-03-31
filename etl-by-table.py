@@ -1,0 +1,152 @@
+import os
+import mysql.connector
+import clickhouse_connect
+from datetime import datetime
+from config import MYSQL_CONFIG, CLICKHOUSE_CONFIG
+
+BATCH_SIZE = 10000
+
+# ENV
+TABLE = os.getenv("TABLE")
+BATCH_COUNT = int(os.getenv("BATCH_COUNT", "0"))  # 0 = unlimited
+
+ID_BASED_TABLES = set(
+    t.strip() for t in os.getenv("ID_BASED_TABLES", "").split(",") if t.strip()
+)
+
+
+def get_clickhouse_tables(ch_client):
+    result = ch_client.query("SHOW TABLES")
+    return set(row[0] for row in result.result_rows)
+
+
+def get_last_run(ch_client, table):
+    try:
+        result = ch_client.query(f"SELECT max(updated_at) FROM `{table}`")
+        last_run = result.result_rows[0][0]
+
+        if last_run is None:
+            return datetime(1970, 1, 1)
+
+        return last_run
+
+    except Exception as e:
+        print(f"[WARN] {table}: fallback last_run ({e})")
+        return datetime(1970, 1, 1)
+
+
+def get_last_id(ch_client, table):
+    try:
+        result = ch_client.query(f"SELECT max(id) FROM `{table}`")
+        last_id = result.result_rows[0][0]
+
+        return last_id or 0
+
+    except Exception as e:
+        print(f"[WARN] {table}: fallback last_id ({e})")
+        return 0
+
+
+def clean_row(row, columns):
+    cleaned = []
+    for col in columns:
+        val = row.get(col)
+
+        if col == "updated_at" and val is None:
+            val = datetime(1970, 1, 1)
+
+        cleaned.append(val)
+
+    return cleaned
+
+
+def sync_table(mysql_conn, ch_client, table):
+    cursor = mysql_conn.cursor(dictionary=True, buffered=False)
+
+    try:
+        # your existing logic here
+        use_id = table in ID_BASED_TABLES
+
+        if use_id:
+            last_id = get_last_id(ch_client, table)
+            print(f"{table}: using ID mode, last_id = {last_id}")
+        else:
+            last_run = get_last_run(ch_client, table)
+            print(f"{table}: using updated_at mode, last_run = {last_run}")
+
+        batch_counter = 0
+        total_rows = 0
+
+        while True:
+            if BATCH_COUNT > 0 and batch_counter >= BATCH_COUNT:
+                print(f"[STOP] Reached BATCH_COUNT={BATCH_COUNT}")
+                break
+
+            if use_id:
+                query = f"""
+                    SELECT *
+                    FROM `{table}`
+                    WHERE id > %s
+                    ORDER BY id
+                    LIMIT %s
+                """
+                cursor.execute(query, (last_id, BATCH_SIZE))
+            else:
+                query = f"""
+                    SELECT *
+                    FROM `{table}`
+                    WHERE updated_at > %s
+                    ORDER BY updated_at
+                    LIMIT %s
+                """
+                cursor.execute(query, (last_run, BATCH_SIZE))
+
+            rows = cursor.fetchall()
+
+            if not rows:
+                break
+
+            columns = rows[0].keys()
+            data = [clean_row(row, columns) for row in rows]
+
+            ch_client.insert(
+                table,
+                data,
+                column_names=columns
+            )
+
+            batch_counter += 1
+            total_rows += len(rows)
+
+            if use_id:
+                last_id = rows[-1]["id"]
+                print(f"{table}: batch={batch_counter}, rows={len(rows)}, last_id={last_id}")
+            else:
+                last_run = rows[-1]["updated_at"]
+                print(f"{table}: batch={batch_counter}, rows={len(rows)}, last_run={last_run}")
+
+        print(f"[DONE] {table}: total_rows={total_rows}, batches={batch_counter}")
+
+    except Exception as e:
+        print(f"[ERROR] {table}: {e}")
+
+    finally:
+        # ✅ VERY IMPORTANT: always release MySQL resources
+        cursor.close()
+
+def main():
+    if not TABLE:
+        print("[ERROR] TABLE env is required")
+        return
+
+    mysql_conn = mysql.connector.connect(**MYSQL_CONFIG)
+    ch_client = clickhouse_connect.get_client(**CLICKHOUSE_CONFIG)
+
+    print(f"=== Manual Sync Table: {TABLE} ===")
+    print(f"BATCH_SIZE={BATCH_SIZE}, BATCH_COUNT={BATCH_COUNT}")
+
+    sync_table(mysql_conn, ch_client, TABLE)
+
+
+if __name__ == "__main__":
+    main()

@@ -27,7 +27,7 @@ def map_mysql_to_clickhouse(mysql_type):
 
 
 def create_table(mysql_cursor, ch_client, table):
-    mysql_cursor.execute(f"SHOW COLUMNS FROM {table}")
+    mysql_cursor.execute(f"SHOW COLUMNS FROM `{table}`")
     columns = mysql_cursor.fetchall()
 
     ch_columns = []
@@ -59,7 +59,7 @@ def create_table(mysql_cursor, ch_client, table):
         return
 
     ddl = f"""
-    CREATE TABLE IF NOT EXISTS {table} (
+    CREATE TABLE IF NOT EXISTS `{table}` (
         {', '.join(ch_columns)}
     )
     ENGINE = ReplacingMergeTree(updated_at)
