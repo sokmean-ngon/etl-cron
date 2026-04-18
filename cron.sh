@@ -30,10 +30,9 @@ send_webhook() {
 {
   "status": "$status",
   "message": "$message",
-  "database": "$MYSQL_DB",
+  "database": "$CH_DB",
   "duration_seconds": $duration,
-  "output": "$SAFE_OUTPUT",
-  "timestamp": "$(date '+%Y-%m-%d %H:%M:%S')"
+  "output": "$SAFE_OUTPUT"
 }
 EOF
 )
